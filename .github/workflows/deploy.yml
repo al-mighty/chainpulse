@@ -1,73 +1,58 @@
-name: Deploy ChainPulse
-
+name: Deploy chainpulse
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production
+  cancel-in-progress: false
 
 jobs:
-  deploy-backend:
+  release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup SSH
-        run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
-
-      - name: Upload sources
-        run: |
-          rsync -avz --exclude='node_modules' --exclude='.git' --exclude='.turbo' \
-            -e "ssh -i ~/.ssh/deploy_key" \
-            . root@${{ secrets.VPS_HOST }}:/opt/cheslav/chainpulse/
-
-      - name: Build and restart
-        run: |
-          ssh -i ~/.ssh/deploy_key root@${{ secrets.VPS_HOST }} << 'EOF'
-          cd /opt/cheslav/chainpulse
-          docker build --no-cache -t chainpulse .
-          docker rm -f cheslav-chainpulse 2>/dev/null
-          docker run -d \
-            --name cheslav-chainpulse \
-            --network cheslav-net \
-            --restart unless-stopped \
-            chainpulse
-          sleep 3
-          docker logs cheslav-chainpulse 2>&1 | tail -5
-          EOF
-
-  deploy-web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Build web + twa
+      - name: Build release
         run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/release"
+          out="$RUNNER_TEMP/release"
+          corepack enable
+          pnpm install --frozen-lockfile --filter @chainpulse/web --filter @chainpulse/twa
           pnpm --filter @chainpulse/web build
           pnpm --filter @chainpulse/twa build
-
-      - name: Setup SSH
+          cp -R packages/web/dist "$out/chainpulse-web"
+          cp -R packages/twa/dist "$out/twa"
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t demo:ci .
+          docker image inspect demo:ci --format '{{.Id}}' > "$out/image.id"
+          docker save "$(cat "$out/image.id")" -o "$out/image.tar"
+      - name: Deploy verified release
+        env:
+          HOST_PIN: ${{ secrets.DEMO_KNOWN_HOST }}
+          DEPLOY_KEY: ${{ secrets.DEMO_DEPLOY_KEY }}
         run: |
-          mkdir -p ~/.ssh
-          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H ${{ secrets.VPS_HOST }} >> ~/.ssh/known_hosts
-
-      - name: Deploy web + twa
-        run: |
-          ssh -i ~/.ssh/deploy_key root@${{ secrets.VPS_HOST }} "mkdir -p /opt/cheslav/chainpulse-web /opt/cheslav/twa"
-          rsync -avz --delete -e "ssh -i ~/.ssh/deploy_key" \
-            packages/web/dist/ root@${{ secrets.VPS_HOST }}:/opt/cheslav/chainpulse-web/
-          rsync -avz --delete -e "ssh -i ~/.ssh/deploy_key" \
-            packages/twa/dist/ root@${{ secrets.VPS_HOST }}:/opt/cheslav/twa/
+          set -euo pipefail
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$dir/key"
+          printf '%s\n' "$HOST_PIN" > "$dir/known_hosts"
+          host=${HOST_PIN%% *}
+          unset DEPLOY_KEY HOST_PIN
+          tar -C "$RUNNER_TEMP/release" -cf - . | zstd -q -T2 -3 | \
+            ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes \
+              -o UserKnownHostsFile="$dir/known_hosts" -o ServerAliveInterval=20 \
+              -i "$dir/key" "root@$host" "$GITHUB_SHA"
+      - name: Check public demo
+        run: node .github/smoke.mjs
