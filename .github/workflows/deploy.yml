@@ -18,6 +18,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: init.defaultBranch
+          GIT_CONFIG_VALUE_0: main
         with:
           persist-credentials: false
       - uses: actions/setup-node@v7.2.0
@@ -29,7 +33,8 @@ jobs:
           mkdir "$RUNNER_TEMP/release"
           out="$RUNNER_TEMP/release"
           corepack enable
-          pnpm install --frozen-lockfile --filter @chainpulse/web --filter @chainpulse/twa
+          # Vite consumes browser modules only. Do not compile native wallet addons.
+          pnpm install --ignore-scripts --frozen-lockfile --filter @chainpulse/web --filter @chainpulse/twa
           pnpm --filter @chainpulse/web build
           pnpm --filter @chainpulse/twa build
           cp -R packages/web/dist "$out/chainpulse-web"
